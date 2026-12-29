@@ -9,12 +9,17 @@ import (
 
 type Config struct {
 	Port               string
+	AppEnv             string
 	DBDriver           string
 	DBURL              string
 	MotherAPIURL       string
+	MotherClientID     string
+	MotherRedirectURI  string
 	FrontendURL        string
 	AllowedOrigins     string
 	OAuthPublicKeyPath string
+	SSOCookiePrefix    string
+	SSOCookieSecret    string
 	GCSProjectID       string
 	GCSBucketName      string
 	GCSKeyFile         string
@@ -26,28 +31,34 @@ type Config struct {
 var Envs *Config
 
 func LoadConfig() {
-	// Simple .env loader since we don't have godotenv yet
 	loadEnvFile(".env")
 
 	Envs = &Config{
 		Port:               getEnv("PORT", "8001"),
+		AppEnv:             getEnv("APP_ENV", "local"),
 		DBDriver:           strings.ToLower(getEnv("DB_DRIVER", "")),
 		DBURL:              getEnv("DATABASE_URL", ""),
-		MotherAPIURL:       getEnv("APP_MADRE_URL", "http://localhost:8000"),
-		FrontendURL:        getEnv("APP_URL_FRONTEND", "http://localhost:5190"),
-		AllowedOrigins:     getEnv("ALLOWED_ORIGINS", "*"),
+		MotherAPIURL:       strings.TrimRight(getEnv("APP_MADRE_URL", "http://localhost:8000"), "/"),
+		MotherClientID:     getEnv("APP_MADRE_CLIENT_ID", ""),
+		MotherRedirectURI:  getEnv("APP_MADRE_REDIRECT_URI", ""),
+		FrontendURL:        strings.TrimRight(getEnv("APP_URL_FRONTEND", "http://localhost:5190"), "/"),
+		AllowedOrigins:     getEnv("ALLOWED_ORIGINS", "http://localhost:5190"),
 		OAuthPublicKeyPath: getEnv("OAUTH_PUBLIC_KEY_PATH", "./keys/oauth-public.key"),
+		SSOCookiePrefix:    getEnv("SSO_COOKIE_PREFIX", "hum_"),
+		SSOCookieSecret:    getEnv("SSO_COOKIE_SECRET", ""),
 		GCSProjectID:       getEnv("GCS_PROJECT_ID", ""),
 		GCSBucketName:      getEnv("GCS_BUCKET_NAME", ""),
 		GCSKeyFile:         getEnv("GCS_KEY_FILE", ""),
-		BackupMadreToken:   getEnv("BACKUP_MADRE_TOKEN", "secreto_backup_hija_app2_2026"),
+		BackupMadreToken:   getEnv("BACKUP_MADRE_TOKEN", ""),
 		BackupPgDumpPath:   getEnv("BACKUP_PG_DUMP_PATH", "pg_dump"),
 		GCSPathPrefix:      getEnv("GCS_PATH_PREFIX", "App_Documentos"),
 	}
 
-
 	if Envs.DBURL == "" {
 		fmt.Println("Warning: DATABASE_URL not set in .env")
+	}
+	if len(strings.TrimSpace(Envs.SSOCookieSecret)) < 16 {
+		fmt.Println("Warning: SSO_COOKIE_SECRET not set or too short (< 16 chars) in .env")
 	}
 }
 
@@ -68,14 +79,13 @@ func loadEnvFile(filename string) {
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") || strings.TrimSpace(line) == "" {
 			continue
 		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) == 2 {
 			key := strings.TrimSpace(parts[0])
 			value := strings.TrimSpace(parts[1])
-			// Remove quotes if present
 			value = strings.Trim(value, `"'`)
 			os.Setenv(key, value)
 		}
@@ -83,14 +93,8 @@ func loadEnvFile(filename string) {
 }
 
 func (c *Config) GetMySQLDSN() string {
-	// Convert FastAPI/SQLAlchemy URL to Go MySQL DSN if necessary
-	// SQLAlchemy: mysql+pymysql://root:@127.0.0.1:3306/creditos
-	// Go DSN: root:@tcp(127.0.0.1:3306)/creditos?charset=utf8mb4&parseTime=True&Loc=Local
-
 	dsn := c.DBURL
 
-	// Handle mysql://user:pass@host:3306/db
-	// (GORM's mysql driver expects the go-sql-driver/mysql DSN format.)
 	if strings.HasPrefix(dsn, "mysql://") {
 		trimmed := strings.TrimPrefix(dsn, "mysql://")
 		parts := strings.Split(trimmed, "@")
@@ -124,8 +128,6 @@ func (c *Config) GetMySQLDSN() string {
 }
 
 func (c *Config) GetPostgresDSN() string {
-	// GORM PostgreSQL driver supports standard postgres:// URLs
-	// We just ensure it's not the SQLAlchemy style if mistakenly used
 	dsn := c.DBURL
 	if strings.HasPrefix(dsn, "postgres+psycopg2://") {
 		return strings.Replace(dsn, "postgres+psycopg2://", "postgres://", 1)

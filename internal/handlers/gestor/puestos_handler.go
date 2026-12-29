@@ -20,13 +20,13 @@ func GetPuestos(c *fiber.Ctx) error {
 
 // SyncPuestos sincroniza activamente los puestos desde la App Madre
 func SyncPuestos(c *fiber.Ctx) error {
-	rawAuth := c.Get("Authorization")
-	if rawAuth == "" {
+	token, _, err := auth.ExtractToken(c)
+	if err != nil || token == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "No se proporcionó token"})
 	}
 
 	// 1. Consultar a la App Madre usando el cliente centralizado
-	motherPuestosRaw, err := auth.FetchPuestosFromMother(rawAuth)
+	motherPuestosRaw, err := auth.FetchPuestosFromMother("Bearer " + token)
 	if err != nil {
 		fmt.Printf("[ERROR SyncPuestos] %v\n", err)
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{

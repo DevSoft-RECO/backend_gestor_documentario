@@ -14,8 +14,12 @@ import (
 func SetupRoutes(app *fiber.App) {
 	api := app.Group("/api")
 
-	// Auth
+	// Auth & SSO (Cookies HttpOnly)
+	api.Post("/sso/exchange", handlers.SSOExchangeHandler)
+	api.Post("/sso/logout", handlers.SSOLogoutHandler)
 	api.Get("/me", handlers.MeHandler)
+	api.Post("/broadcasting/auth", middleware.AuthRequired, handlers.BroadcastingAuthHandler)
+	api.Post("/sso/heartbeat", middleware.AuthRequired, handlers.SSOHeartbeatHandler)
 
 	// Módulo Gestor Documental (Real) - Protegido
 	gestorGroup := api.Group("/gestor", middleware.AuthRequired)
