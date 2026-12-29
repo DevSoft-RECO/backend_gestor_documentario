@@ -36,8 +36,8 @@ func main() {
 	app := fiber.New(fiber.Config{
 		AppName:         "APP9 Gestor Documentario (HUM) — Backend Go",
 		BodyLimit:       100 * 1024 * 1024, // Limite de 100MB para subida de archivos (Documentos)
-		ReadBufferSize:  32 * 1024,         // 32KB: evita ERR_CONNECTION_RESET cuando hay múltiples cookies SSO en el dominio
-		WriteBufferSize: 16 * 1024,         // 16KB: espacio holgado para Set-Cookie cifradas + headers CORS
+		ReadBufferSize:  64 * 1024,         // 64KB: evita 431 Request Header Fields Too Large con headers/cookies grandes
+		WriteBufferSize: 32 * 1024,         // 32KB: espacio holgado para Set-Cookie cifradas + headers CORS
 	})
 
 	// 5. Middleware
