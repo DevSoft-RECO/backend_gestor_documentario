@@ -61,10 +61,12 @@ func SetupRoutes(app *fiber.App) {
 
 	// Operaciones Quirúrgicas (Índices y Manipulación por Página)
 	gestorGroup.Get("/documentos/:documento_id/indices", gestor.ObtenerIndices)
+	gestorGroup.Post("/documentos/:documento_id/indices", gestor.CrearIndice)
 	gestorGroup.Post("/documentos/:documento_id/insertar", gestor.InsertarPaginas)
 	gestorGroup.Post("/documentos/:documento_id/reemplazar", gestor.ReemplazarPaginaEspecifica)
 	gestorGroup.Delete("/documentos/:documento_id/eliminar", gestor.EliminarPaginaEspecifica)
 	gestorGroup.Put("/indices/:id", gestor.ActualizarIndice)
+	gestorGroup.Delete("/indices/:id", gestor.EliminarIndice)
 	gestorGroup.Get("/busqueda/documento/:numero", gestor.BuscarDocumentoPorNumero)
 	gestorGroup.Get("/dashboard/stats", middleware.RequirePermission("ver-dashboard-hum-norm"), gestor.GetDashboardStats)
 	gestorGroup.Get("/dashboard/gcs-size", middleware.RequirePermission("ver-dashboard-hum-norm"), gestor.GetGCSStorageSize)

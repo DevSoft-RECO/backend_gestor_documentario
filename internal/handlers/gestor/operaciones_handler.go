@@ -36,6 +36,26 @@ func getUsuarioIDFromToken(c *fiber.Ctx) uint {
 	return usuarioID
 }
 
+func canEditDocumento(c *fiber.Ctx, documento *models.Documento) bool {
+	if isUserSuperAdmin(c) {
+		return true
+	}
+	if len(documento.Subcategoria.PuestosAutorizados) == 0 {
+		return true
+	}
+	usuarioID := getUsuarioIDFromToken(c)
+	var userLocal models.Usuario
+	if db.DB.First(&userLocal, usuarioID).Error != nil || userLocal.IDPuesto == nil {
+		return false
+	}
+	for _, p := range documento.Subcategoria.PuestosAutorizados {
+		if p.PuestoID == *userLocal.IDPuesto && p.Editar {
+			return true
+		}
+	}
+	return false
+}
+
 // ObtenerIndices devuelve los índices asociados a un documento y el total de páginas físicas.
 func ObtenerIndices(c *fiber.Ctx) error {
 	documentoID := c.Params("documento_id")
@@ -602,8 +622,19 @@ func EliminarPaginaEspecifica(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Error al actualizar total de páginas en BD"})
 	}
 
-	// 2. Lógico: Eliminar el índice que apuntaba exactamente a esta página (si existe)
-	tx.Where("documento_id = ? AND pagina_inicio = ?", documento.ID, targetPage).Delete(&models.IndicePagina{})
+	// 2. Lógico: Cascada inteligente de índices
+	// Si existe un índice en targetPage, solo se elimina si era la única/última hoja de ese bloque
+	// (es decir, si era la última página del PDF o si targetPage+1 ya tiene su propio índice).
+	// Si targetPage+1 NO tiene índice, el bloque tenía 2+ hojas, por lo que el índice se conserva en targetPage.
+	var nextPageIdxCount int64
+	if targetPage < pageCount {
+		tx.Model(&models.IndicePagina{}).
+			Where("documento_id = ? AND pagina_inicio = ?", documento.ID, targetPage+1).
+			Count(&nextPageIdxCount)
+	}
+	if targetPage >= pageCount || nextPageIdxCount > 0 {
+		tx.Where("documento_id = ? AND pagina_inicio = ?", documento.ID, targetPage).Delete(&models.IndicePagina{})
+	}
 
 	// Operación en cascada: restar 1 a página de inicio de índices posteriores
 	if err := tx.Model(&models.IndicePagina{}).
@@ -613,11 +644,96 @@ func EliminarPaginaEspecifica(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Error al actualizar índices en cascada"})
 	}
 
+	// Red de seguridad: purgar cualquier índice huérfano fuera del nuevo rango de páginas
+	newTotalPages := pageCount - 1
+	tx.Where("documento_id = ? AND pagina_inicio > ?", documento.ID, newTotalPages).Delete(&models.IndicePagina{})
+
 	tx.Commit()
 	return c.JSON(fiber.Map{"message": "Página eliminada y cascada actualizada"})
 }
 
-// ActualizarIndice permite modificar la etiqueta, número de documento y fecha de vencimiento de un índice.
+// CrearIndice permite registrar un nuevo índice lógico sobre una página existente del PDF sin modificar el archivo físico.
+func CrearIndice(c *fiber.Ctx) error {
+	documentoIDStr := c.Params("documento_id")
+	documentoID, err := strconv.ParseUint(documentoIDStr, 10, 32)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID de documento inválido"})
+	}
+
+	var documento models.Documento
+	if err := db.DB.Preload("Subcategoria.PuestosAutorizados").First(&documento, uint(documentoID)).Error; err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Documento no encontrado"})
+	}
+
+	if !canEditDocumento(c, &documento) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "No tienes permiso para agregar índices a este documento"})
+	}
+
+	var input struct {
+		PaginaInicio     int     `json:"pagina_inicio"`
+		Etiqueta         string  `json:"etiqueta"`
+		NumeroDocumento  *string `json:"numero_documento"`
+		TipoFecha        *string `json:"tipo_fecha"`
+		FechaVencimiento *string `json:"fecha_vencimiento"`
+	}
+
+	if err := c.BodyParser(&input); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Cuerpo de solicitud inválido"})
+	}
+
+	if strings.TrimSpace(input.Etiqueta) == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "La etiqueta no puede estar vacía"})
+	}
+
+	maxPage := documento.TotalPaginas
+	if input.PaginaInicio < 1 || (maxPage > 0 && input.PaginaInicio > maxPage) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": fmt.Sprintf("La página debe estar entre 1 y %d", maxPage),
+		})
+	}
+
+	var existing int64
+	db.DB.Model(&models.IndicePagina{}).
+		Where("documento_id = ? AND pagina_inicio = ?", documento.ID, input.PaginaInicio).
+		Count(&existing)
+	if existing > 0 {
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Ya existe un índice asignado a esa página"})
+	}
+
+	indice := models.IndicePagina{
+		DocumentoID:    documento.ID,
+		PaginaInicio:   input.PaginaInicio,
+		TipoMovimiento: "Manual",
+		Etiqueta:       strings.TrimSpace(input.Etiqueta),
+		UsuarioID:      getUsuarioIDFromToken(c),
+	}
+
+	if input.NumeroDocumento != nil && strings.TrimSpace(*input.NumeroDocumento) != "" {
+		trimmed := strings.TrimSpace(*input.NumeroDocumento)
+		indice.NumeroDocumento = &trimmed
+	}
+
+	if input.FechaVencimiento != nil && strings.TrimSpace(*input.FechaVencimiento) != "" {
+		dateStr := strings.TrimSpace(*input.FechaVencimiento)
+		parsedDate, err := time.Parse("2006-01-02", dateStr)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Fecha con formato inválido (debe ser AAAA-MM-DD)"})
+		}
+		indice.FechaVencimiento = &parsedDate
+		if input.TipoFecha != nil && strings.TrimSpace(*input.TipoFecha) != "" {
+			trimmedTipo := strings.TrimSpace(*input.TipoFecha)
+			indice.TipoFecha = &trimmedTipo
+		}
+	}
+
+	if err := db.DB.Create(&indice).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Error al crear el índice"})
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"message": "Índice creado exitosamente", "indice": indice})
+}
+
+// ActualizarIndice permite modificar la etiqueta, página, número de documento y fecha de un índice.
 func ActualizarIndice(c *fiber.Ctx) error {
 	indiceIDStr := c.Params("id")
 	indiceID, err := strconv.ParseUint(indiceIDStr, 10, 32)
@@ -626,6 +742,7 @@ func ActualizarIndice(c *fiber.Ctx) error {
 	}
 
 	var input struct {
+		PaginaInicio     *int    `json:"pagina_inicio"`
 		Etiqueta         string  `json:"etiqueta"`
 		NumeroDocumento  *string `json:"numero_documento"`
 		TipoFecha        *string `json:"tipo_fecha"`
@@ -645,8 +762,33 @@ func ActualizarIndice(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Índice no encontrado"})
 	}
 
+	var documento models.Documento
+	if err := db.DB.Preload("Subcategoria.PuestosAutorizados").First(&documento, indice.DocumentoID).Error; err == nil {
+		if !canEditDocumento(c, &documento) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "No tienes permiso para actualizar índices en este documento"})
+		}
+		if input.PaginaInicio != nil {
+			newPage := *input.PaginaInicio
+			if newPage < 1 || (documento.TotalPaginas > 0 && newPage > documento.TotalPaginas) {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": fmt.Sprintf("La página debe estar entre 1 y %d", documento.TotalPaginas),
+				})
+			}
+			if newPage != indice.PaginaInicio {
+				var conflict int64
+				db.DB.Model(&models.IndicePagina{}).
+					Where("documento_id = ? AND pagina_inicio = ? AND id <> ?", documento.ID, newPage, indice.ID).
+					Count(&conflict)
+				if conflict > 0 {
+					return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Ya existe otro índice en esa página"})
+				}
+				indice.PaginaInicio = newPage
+			}
+		}
+	}
+
 	indice.Etiqueta = strings.TrimSpace(input.Etiqueta)
-	
+
 	if input.NumeroDocumento != nil && strings.TrimSpace(*input.NumeroDocumento) != "" {
 		trimmedNum := strings.TrimSpace(*input.NumeroDocumento)
 		indice.NumeroDocumento = &trimmedNum
@@ -677,5 +819,29 @@ func ActualizarIndice(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(fiber.Map{"message": "Índice actualizado exitosamente", "indice": indice})
+}
+
+// EliminarIndice elimina un índice lógico (solo etiqueta, NO borra páginas del PDF). Exclusivo para Super Admin.
+func EliminarIndice(c *fiber.Ctx) error {
+	if !isUserSuperAdmin(c) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Solo un Super Admin puede eliminar índices"})
+	}
+
+	indiceIDStr := c.Params("id")
+	indiceID, err := strconv.ParseUint(indiceIDStr, 10, 32)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID de índice inválido"})
+	}
+
+	var indice models.IndicePagina
+	if err := db.DB.First(&indice, uint(indiceID)).Error; err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Índice no encontrado"})
+	}
+
+	if err := db.DB.Delete(&indice).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Error al eliminar el índice"})
+	}
+
+	return c.JSON(fiber.Map{"message": "Índice eliminado exitosamente"})
 }
 
